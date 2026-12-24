@@ -58,12 +58,15 @@ export function normsFor(victim, settings) {
   const norms = { ...DEFAULT_NORMS[category], ...(settings.norms?.[category] ?? {}) };
   // Insuffisant respiratoire chronique : objectif SpO2 89-92 %.
   if (victim.irc) norms.spo2 = [89, null];
+  const usual = parseNumber(victim.paHabituelle);
+  if (usual > 0) norms.pasUsual = usual;
   return norms;
 }
 
 export function evaluate(key, value, norms) {
   if (value == null) return null;
   if (key === 'gly' && norms.hypo?.[0] != null && value < norms.hypo[0]) return { arrow: '↓', label: 'hypoglycémie' };
+  if (key === 'pas' && norms.pasUsual && value < norms.pasUsual * 0.7) return { arrow: '↓', label: 'chute de plus de 30 %' };
   const [min, max] = norms[key] ?? [null, null];
   if (min != null && value < min) return { arrow: '↓', label: 'bas' };
   if (max != null && value > max) return { arrow: '↑', label: 'haut' };
@@ -71,7 +74,7 @@ export function evaluate(key, value, norms) {
 }
 
 export const hasNorm = (key, norms) =>
-  (norms[key] ?? []).some((x) => x != null) || (key === 'gly' && norms.hypo?.[0] != null);
+  (norms[key] ?? []).some((x) => x != null) || (key === 'gly' && norms.hypo?.[0] != null) || (key === 'pas' && !!norms.pasUsual);
 
 export const gcsTotal = (v) => (v.gcsE && v.gcsV && v.gcsM ? Number(v.gcsE) + Number(v.gcsV) + Number(v.gcsM) : null);
 

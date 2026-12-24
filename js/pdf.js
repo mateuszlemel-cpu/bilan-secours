@@ -1,6 +1,6 @@
 // Générateur PDF minimal (A4, Helvetica, texte et tableau), sans dépendance.
 import { MEASURES, normsFor, evaluate, valueOf, formatValue, unitOf } from './norms.js';
-import { buildSummary, followUpLines, actionText, hm, dmy } from './summary.js';
+import { buildSummary, followUpSections, actionText, hm, dmy } from './summary.js';
 
 const W = 595.28;
 const H = 841.89;
@@ -70,6 +70,11 @@ const RED = '0.75 0.05 0.1';
 const WHITE = '1 1 1';
 const NAVY = '0.08 0.16 0.3';
 const GREY = '0.92 0.93 0.95';
+// Mêmes couleurs que les étapes à l'écran (style.css).
+const TONES = {
+  circ: '0.72 0.31 0.02', x: '0.56 0.05 0.09', a: '0.02 0.44 0.64', b: '0.12 0.31 0.77',
+  c: '0.82 0.12 0.18', d: '0.08 0.48 0.24', e: '0.48 0.2 0.79', comp: '0.27 0.33 0.42', vital: '0.62 0.07 0.12',
+};
 
 function document_() {
   const pages = [];
@@ -101,21 +106,30 @@ function document_() {
       text(M, y, value, 17, true, NAVY);
       y -= 15;
       text(M, y, sub, 9);
-      y -= 4;
+      y -= 8;
+      // Bandeau aux couleurs du XABCDE.
+      const colors = ['circ', 'x', 'a', 'b', 'c', 'd', 'e'];
+      const step = (W - 2 * M) / colors.length;
+      colors.forEach((id, i) => rect(M + i * step, y, step, 3.5, TONES[id]));
     },
-    heading(value) {
-      ensure(48);
+    heading(value, tone) {
+      ensure(82);
       y -= 26;
-      rect(M, y - 4, W - 2 * M, 17, NAVY);
+      rect(M, y - 4, W - 2 * M, 17, TONES[tone] ?? NAVY);
       text(M + 6, y + 1, value, 11, true, WHITE);
       y -= 5;
     },
-    para(value, alert = false) {
-      for (const l of wrap(value, 10, alert, W - 2 * M - 6)) {
+    para(value, alert = false, step = null) {
+      const indent = step ? 24 : 6;
+      wrap(value, 10, alert, W - 2 * M - indent).forEach((l, i) => {
         ensure(14);
         y -= 13.5;
-        text(M + 6, y, l, 10, alert, alert ? RED : BLACK);
-      }
+        if (step && !i) {
+          rect(M + 5, y - 3, 13, 12.5, TONES[step]);
+          text(M + 8, y, step.toUpperCase(), 10, true, WHITE);
+        }
+        text(M + indent, y, l, 10, alert, alert ? RED : BLACK);
+      });
     },
     table(columns, rows) {
       const header = () => {
@@ -176,22 +190,21 @@ export function buildPdf(it, settings) {
   const doc = document_();
   doc.title('Fiche bilan secouriste', `Intervention du ${dmy(it.createdAt)}, ouverte à ${hm(it.createdAt)}`);
 
-  const followUp = followUpLines(it);
-  if (followUp.length) {
-    doc.heading('Suivi de l’intervention');
-    followUp.forEach((l) => doc.para(l));
+  for (const s of followUpSections(it)) {
+    doc.heading(s.title);
+    s.lines.forEach((l) => doc.para(l));
   }
 
   // Les gestes et l'évolution sont détaillés plus bas.
   for (const s of buildSummary(it, settings)) {
     if (s.title === 'Gestes effectués' || s.title === 'Évolution') continue;
-    doc.heading(s.title);
-    s.lines.forEach((l) => doc.para(l.text, l.alert));
+    doc.heading(s.title, s.tone);
+    s.lines.forEach((l) => doc.para(l.step ? l.text.replace(/^\w : /, '') : l.text, l.alert, l.step));
   }
 
   const vitals = [...it.vitals].sort((a, b) => a.time.localeCompare(b.time));
   if (vitals.length) {
-    doc.heading('Surveillance (en rouge : hors seuils)');
+    doc.heading('Surveillance (en rouge : hors seuils)', 'circ');
     const keys = ['fr', 'spo2', 'fc', 'pas', 'trc', 'temp', 'gly', 'gcs', 'eva'];
     const columns = [{ label: 'Heure', w: 47 }, ...keys.map((k) => ({ label: k === 'pas' ? 'PA' : MEASURES.find((m) => m.k === k).label, w: k === 'pas' ? 60 : 51 }))];
     const rows = vitals.map((v) => [

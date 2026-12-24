@@ -1,6 +1,8 @@
 import { h, openSheet, closeSheet, confirmSheet, toast, hideToast } from './ui.js';
 import * as store from './store.js';
-import { STEPS, GESTURES, TIMES, OUTCOMES, TRANSPORTERS, gesture } from './data.js';
+import {
+  STEPS, GESTURES, GCS, TIMES, OUTCOMES, TRANSPORTERS, REFUSALS, DISPATCH, IDENTITY, CLOSING, gesture, isAlert,
+} from './data.js';
 import {
   CATEGORIES, MEASURES, DEFAULT_NORMS, measure, categoryLabel, categoryOf, normsFor, parseNumber,
   evaluate, hasNorm, gcsTotal, valueOf, latestValues, formatValue, unitOf,
@@ -56,6 +58,7 @@ function route() {
 function render() {
   const nodes = view.name === 'home' ? homeView() : view.name === 'settings' ? settingsView() : interventionView();
   root.replaceChildren(...nodes);
+  measureBars();
   tick();
   const table = root.querySelector('.table-scroll');
   if (table) table.scrollLeft = table.scrollWidth;
@@ -66,6 +69,14 @@ function refresh() {
   render();
   window.scrollTo(0, y);
 }
+
+// La barre XABCDE se cale entre l'en-tête et les onglets, dont la hauteur varie.
+function measureBars() {
+  const style = document.documentElement.style;
+  style.setProperty('--header-h', `${root.querySelector('header')?.offsetHeight ?? 0}px`);
+  style.setProperty('--tabbar-h', `${root.querySelector('.tabbar')?.offsetHeight ?? 0}px`);
+}
+window.addEventListener('resize', measureBars);
 
 function tick() {
   for (const el of document.querySelectorAll('[data-since]')) {
@@ -88,11 +99,11 @@ function homeView() {
   return [
     h('header', { class: 'sticky' },
       h('div', { class: 'top' },
-        h('h1', null, 'Bilan Secours'),
+        h('h1', null, 'Bilan ', h('em', null, 'Secours')),
         h('a', { class: 'btn', href: '#/reglages' }, 'Réglages'))),
     h('main', null,
       inSafari ? h('p', { class: 'block' }, 'Pour l’installer : bouton Partager de Safari, puis « Sur l’écran d’accueil ». Ouvre ensuite toujours l’app depuis son icône.') : null,
-      h('button', { type: 'button', class: 'primary big', onclick: create }, '+ Nouvelle intervention'),
+      h('button', { type: 'button', class: 'start big', onclick: create }, '+ Nouvelle intervention'),
       h('a', { class: 'btn big danger-outline', href: 'tel:15' }, 'Appeler le 15'),
       items.length
         ? h('ul', { class: 'list' }, items.map(card))
@@ -131,7 +142,9 @@ function findings(norms) {
   for (const step of STEPS) {
     for (const f of step.fields) {
       const value = it.bilan[step.id]?.[f.k];
-      if (f.alert?.includes(value)) out.push(`${step.id.toUpperCase()} : ${(f.say?.[value] ?? value).toLowerCase()}`);
+      if (!isAlert(f, value)) continue;
+      const words = !Array.isArray(value) ? (f.say?.[value] ?? value) : value.length > 2 ? `${value.length} ${f.unit}` : value.join(', ');
+      out.push(`${step.id.toUpperCase()} : ${words.toLowerCase()}`);
     }
   }
   for (const [key, { value }] of Object.entries(latestValues(it.vitals))) {
@@ -161,6 +174,7 @@ function headerContent() {
 
 function updateHeader() {
   document.getElementById('hdr')?.replaceChildren(...headerContent());
+  measureBars();
   tick();
 }
 
@@ -184,7 +198,7 @@ function stepStatus(step, norms) {
   const data = it.bilan[step.id] ?? {};
   const latest = latestValues(it.vitals);
   const measures = (step.measures ?? []).filter((k) => latest[k]);
-  if (step.fields.some((f) => f.alert?.includes(data[f.k])) || measures.some((k) => evaluate(k, latest[k].value, norms))) return 'alert';
+  if (step.fields.some((f) => isAlert(f, data[f.k])) || measures.some((k) => evaluate(k, latest[k].value, norms))) return 'alert';
   const identity = step.id === 'circ' && (filled(it.victim.sex) || filled(it.victim.age));
   return identity || measures.length || step.fields.some((f) => filled(data[f.k])) ? 'done' : '';
 }
@@ -196,46 +210,55 @@ function showStep(id) {
   window.scrollTo(0, 0);
 }
 
+const STATUS = { alert: 'anomalie', done: 'rempli' };
+
 function bilanTab() {
   const norms = normsFor(it.victim, settings);
   const index = Math.max(0, STEPS.findIndex((s) => s.id === view.step));
   const step = STEPS[index];
   const data = (it.bilan[step.id] ??= {});
   const next = STEPS[index + 1];
-  return [
-    h('div', { class: 'steps' }, STEPS.map((s) => h('button', {
-      type: 'button',
-      class: `step ${stepStatus(s, norms)}${s === step ? ' current' : ''}`,
-      onclick: () => showStep(s.id),
-    }, s.tab))),
-    h('h2', null, step.title),
-    h('p', { class: 'muted' }, step.hint),
-    step.id === 'circ' ? victimFields() : null,
-    step.fields.map((f) => field(f, data)),
-    step.measures ? measuresBlock(step, norms) : null,
-    step.gestures ? h('div', { class: 'block' },
-      h('h3', null, 'Gestes (l’heure est notée)'),
-      h('div', { class: 'gestures' }, step.gestures.map((id) => gestureButton(gesture(id))))) : null,
-    h('div', { class: 'row' },
-      index ? h('button', { type: 'button', onclick: () => showStep(STEPS[index - 1].id) }, '← Précédent') : h('span'),
-      next
-        ? h('button', { type: 'button', class: 'primary', onclick: () => showStep(next.id) }, 'Suivant →')
-        : h('a', { class: 'btn primary', href: `#/i/${it.id}/transmission/${view.step}` }, 'Transmettre →')),
-  ].flat(Infinity).filter(Boolean);
+  return h('div', { class: `bilan s-${step.id}` },
+    h('nav', { class: 'rail', 'aria-label': 'Étapes du bilan' }, STEPS.map((s) => {
+      const status = stepStatus(s, norms);
+      return h('button', {
+        type: 'button',
+        class: `step s-${s.id} ${status}${s === step ? ' current' : ''}`,
+        'aria-current': s === step ? 'step' : null,
+        'aria-label': [s.title, STATUS[status]].filter(Boolean).join(', '),
+        onclick: () => showStep(s.id),
+      }, h('b', null, s.letter), h('small', null, s.short));
+    })),
+    h('div', { class: 'pane' },
+      h('h2', { class: 'banner' }, step.title),
+      h('p', { class: 'hint' }, step.hint),
+      step.id === 'circ' ? victimFields() : null,
+      step.fields.filter((f) => !f.legacy).map((f) => field(f, data)),
+      step.glasgow ? glasgowBlock(data) : null,
+      step.measures ? measuresBlock(step, norms) : null,
+      step.gestures ? h('div', { class: 'block' },
+        h('h3', null, 'Gestes (l’heure est notée)'),
+        h('div', { class: 'gestures' }, step.gestures.map((id) => gestureButton(gesture(id))))) : null,
+      h('div', { class: 'row' },
+        index ? h('button', { type: 'button', 'aria-label': 'Étape précédente', class: 'prev', onclick: () => showStep(STEPS[index - 1].id) }, '←') : null,
+        next
+          ? h('button', { type: 'button', class: 'primary next', onclick: () => showStep(next.id) }, `${next.letter} · ${next.short} →`)
+          : h('a', { class: 'btn primary next', href: `#/i/${it.id}/transmission/${view.step}` }, 'Transmettre →'))));
+}
+
+function chip(value, text, on, onPick, bad = false) {
+  return h('button', {
+    type: 'button',
+    class: `chip${on ? ' on' : ''}${bad ? ' bad' : ''}`,
+    'aria-pressed': String(on),
+    onclick: () => onPick(value, on),
+  }, text);
 }
 
 function chips(label, options, selected, onPick, isBad = () => false) {
   return h('fieldset', null,
     h('legend', null, label),
-    h('div', { class: 'chips' }, options.map(([value, text]) => {
-      const on = selected.includes(value);
-      return h('button', {
-        type: 'button',
-        class: `chip${on ? ' on' : ''}${isBad(value) ? ' bad' : ''}`,
-        'aria-pressed': String(on),
-        onclick: () => onPick(value, on),
-      }, text);
-    })));
+    h('div', { class: 'chips' }, options.map(([value, text]) => chip(value, text, selected.includes(value), onPick, isBad(value)))));
 }
 
 function field(f, data) {
@@ -247,16 +270,73 @@ function field(f, data) {
   if (f.type === 'choice' || f.type === 'multi') {
     const multi = f.type === 'multi';
     const selected = multi ? (value ?? []) : [value];
-    return chips(f.label, f.options.map((o) => [o, o]), selected, (option, on) => {
-      if (multi) set(on ? selected.filter((x) => x !== option) : [...selected, option]);
-      else set(on ? '' : option);
+    const pick = (option, on) => {
+      if (!multi) set(on ? '' : option);
+      else if (on) set(selected.filter((x) => x !== option));
+      else if (option === f.none) set([option]);
+      else set([...selected.filter((x) => x !== f.none), option]);
       refresh();
-    }, (o) => f.alert?.includes(o));
+    };
+    const buttons = (options) => h('div', { class: 'chips' },
+      options.map((o) => chip(o, o, selected.includes(o), pick, isAlert(f, multi ? [o] : o))));
+    return h('fieldset', { class: f.layout },
+      h('legend', null, f.label),
+      f.groups
+        ? [buttons([f.none]), f.groups.map(([title, options]) => h('div', { class: 'group' }, title ? h('span', { class: 'sub' }, title) : null, buttons(options)))]
+        : buttons(f.options));
+  }
+  if (f.type === 'counts') {
+    return h('fieldset', null,
+      h('legend', null, f.label),
+      h('div', { class: 'counts' }, f.options.map(([key, label]) => h('label', { class: `count ${key}` }, label,
+        h('input', { type: 'text', inputmode: 'numeric', value: value?.[key] ?? '', oninput: (e) => set({ ...data[f.k], [key]: e.target.value }) })))));
+  }
+  if (f.type === 'usualPa') {
+    return h('label', { class: 'field' }, f.label, h('input', {
+      type: 'text',
+      inputmode: 'numeric',
+      value: it.victim.paHabituelle ?? '',
+      oninput: (e) => { it.victim.paHabituelle = e.target.value; save(); },
+      onchange: updateHeader,
+    }));
   }
   // Pas de nouveau rendu complet ici : il ferait perdre le prochain appui.
   const attrs = { value: value ?? '', oninput: (e) => set(e.target.value), onchange: updateHeader };
   return h('label', { class: 'field' }, f.label,
     f.type === 'area' ? h('textarea', { rows: 3, ...attrs }) : h('input', { type: 'text', inputmode: f.inputmode, ...attrs }));
+}
+
+// Calculette Glasgow : les choix sont remis à zéro après chaque note, pour forcer une vraie réévaluation.
+function glasgowBlock(data) {
+  const total = gcsTotal(data);
+  const flag = total != null && evaluate('gcs', total, normsFor(it.victim, settings));
+  const note = () => {
+    const vital = { id: store.uid(), time: nowIso(), o2: false };
+    for (const [key] of GCS) {
+      vital[key] = data[key];
+      delete data[key];
+    }
+    it.vitals = [...it.vitals, vital].sort(byTime);
+    save();
+    refresh();
+    toast(`Noté à ${hm(vital.time)} : Glasgow ${total}/15`, {
+      action: 'Annuler',
+      run: () => {
+        it.vitals = it.vitals.filter((v) => v.id !== vital.id);
+        save();
+        refresh();
+      },
+    });
+  };
+  return h('div', { class: 'block' },
+    h('h3', null, 'Calcul du Glasgow'),
+    GCS.map(([key, label, options]) => chips(label, options.map(([n, text]) => [n, `${n} · ${text}`]), [data[key]], (n, on) => {
+      data[key] = on ? null : n;
+      save();
+      refresh();
+    })),
+    h('button', { type: 'button', class: `big${total == null ? '' : ' primary'}`, disabled: total == null, onclick: note },
+      total == null ? 'Yeux + verbale + motrice' : `Noter Glasgow ${total}/15${flag ? ` ${flag.arrow}` : ''}`));
 }
 
 function victimFields() {
@@ -401,7 +481,7 @@ function editAction(a) {
 function gesturesTab() {
   const done = [...it.actions].sort(byTime).reverse();
   return [
-    ...GESTURES.map((g) => h('section', null,
+    ...GESTURES.map((g) => h('section', { class: `s-${g.tone}` },
       h('h3', null, g.group),
       h('div', { class: 'gestures' }, g.items.map(gestureButton)))),
     h('section', null,
@@ -447,12 +527,6 @@ function vitalsTab() {
     ...notes.map((v) => h('p', null, h('strong', null, `${hm(v.time)} `), v.note)),
   ];
 }
-
-const GCS = [
-  ['gcsE', 'Yeux', [[4, 'Spontanée'], [3, 'À la demande'], [2, 'À la douleur'], [1, 'Nulle']]],
-  ['gcsV', 'Verbale', [[5, 'Orientée'], [4, 'Confuse'], [3, 'Incohérente'], [2, 'Incompréhensible'], [1, 'Aucune']]],
-  ['gcsM', 'Motrice', [[6, 'À la demande'], [5, 'Adaptée à la douleur'], [4, 'Retrait'], [3, 'Flexion'], [2, 'Extension'], [1, 'Nulle']]],
-];
 
 function readValue(key, text) {
   let n = parseNumber(text);
@@ -561,9 +635,10 @@ function vitalSheet(existing = null, focusKey = null) {
 // ---------- Transmission ----------
 
 function summaryNodes() {
-  return buildSummary(it, settings).map((s) => h('section', null,
+  return buildSummary(it, settings).map((s) => h('section', { class: s.tone ? `tone-${s.tone}` : null },
     h('h3', null, s.title),
-    s.lines.map((l) => h('p', { class: l.alert ? 'bad' : null }, l.text))));
+    s.lines.map((l) => h('p', { class: [l.alert && 'bad', l.step && 'lettered'].filter(Boolean).join(' ') || null },
+      l.step ? [h('b', { class: `badge s-${l.step}` }, l.step.toUpperCase()), h('span', null, l.text.replace(/^\w : /, ''))] : l.text))));
 }
 
 function transmissionTab() {
@@ -613,38 +688,69 @@ function exportPdf() {
 
 // ---------- Suivi de l'intervention ----------
 
+const openSections = new Set(['horaires', 'devenir']);
+
 function followUpTab() {
   const data = (it.suivi ??= {});
   const set = (key, value) => {
     data[key] = value;
     save();
   };
-  const timeField = ([key, label]) => {
+  const timeRow = ([key, label]) => {
     const input = h('input', { type: 'time', 'aria-label': label, value: data[key] ?? '', oninput: (e) => set(key, e.target.value) });
-    return h('div', { class: 'field' }, label,
-      h('div', { class: 'row custom' }, input, h('button', {
-        type: 'button',
-        onclick: () => {
-          input.value = hm(nowIso());
-          set(key, input.value);
-        },
-      }, 'Maintenant')));
+    return h('div', { class: 'time-row' }, h('span', null, label), input, h('button', {
+      type: 'button',
+      'aria-label': `${label} : maintenant`,
+      onclick: () => {
+        input.value = hm(nowIso());
+        set(key, input.value);
+      },
+    }, 'Maint.'));
   };
-  const textField = (key, label, rows) => h('label', { class: 'field' }, label,
-    h(rows ? 'textarea' : 'input', { rows, type: rows ? null : 'text', value: data[key] ?? '', oninput: (e) => set(key, e.target.value) }));
+  const textField = ([key, label, type], rows) => h('label', { class: 'field' }, label,
+    h(rows ? 'textarea' : 'input', {
+      rows,
+      type: rows ? null : type === 'date' ? 'date' : 'text',
+      inputmode: type === 'numeric' || type === 'tel' ? type : null,
+      autocomplete: 'off',
+      value: data[key] ?? '',
+      oninput: (e) => set(key, e.target.value),
+    }));
   const choice = (key, label, options) => chips(label, options.map((o) => [o, o]), [data[key]], (value, on) => {
     set(key, on ? '' : value);
     refresh();
   });
+  const section = (id, tone, title, ...content) => {
+    const el = h('details', { class: `block s-${tone}`, open: openSections.has(id) }, h('summary', null, title), ...content);
+    el.addEventListener('toggle', () => openSections[el.open ? 'add' : 'delete'](id));
+    return el;
+  };
+  const refusal = () => [
+    chips('Refuse', REFUSALS.map((o) => [o, o]), data.refuse ?? [], (value, on) => {
+      set('refuse', on ? data.refuse.filter((x) => x !== value) : [...(data.refuse ?? []), value]);
+      refresh();
+    }),
+    timeRow(['refusH', 'Heure du refus']),
+    textField(['temoins', 'Témoins (noms)']),
+    h('p', { class: 'muted' }, 'La décharge à signer est imprimée dans le PDF.'),
+  ];
   return [
-    h('div', { class: 'block' }, h('h3', null, 'Horaires'), TIMES.map(timeField)),
-    textField('intervenants', 'Intervenants (noms ou indicatifs, un par ligne)', 3),
-    choice('devenir', 'Devenir de la victime', OUTCOMES),
-    data.devenir === 'Transportée' ? [
-      choice('transporteur', 'Transportée par', TRANSPORTERS),
-      textField('destination', 'Destination (hôpital, service)'),
-    ] : null,
-    textField('precisions', 'Précisions (avis du régulateur, conditions du refus…)', 2),
+    section('horaires', 'circ', 'Horaires et équipe', TIMES.map(timeRow), textField(['intervenants', 'Intervenants (un par ligne)'], 3)),
+    section('devenir', 'c', 'Devenir de la victime',
+      choice('devenir', 'Devenir', OUTCOMES),
+      data.devenir === 'Transportée' ? [
+        choice('transporteur', 'Transportée par', TRANSPORTERS),
+        textField(['destination', 'Destination (hôpital, service)']),
+      ] : null,
+      data.devenir === 'Refus de prise en charge' ? refusal() : null,
+      textField(['precisions', 'Précisions (avis du régulateur…)'], 2)),
+    section('identite', 'b', 'Identité de la victime',
+      h('label', { class: 'field' }, 'Nom, prénom', h('input', {
+        type: 'text', autocomplete: 'off', value: it.victim.name, oninput: (e) => { it.victim.name = e.target.value; save(); }, onchange: updateHeader,
+      })),
+      IDENTITY.map((f) => textField(f))),
+    section('depart', 'a', 'Déclenchement', DISPATCH.map((f) => textField(f))),
+    section('fin', 'comp', 'Responsable et matériel', CLOSING.map((f) => textField(f))),
     h('p', { class: 'note' }, 'Ces informations figurent dans le PDF, pas dans la transmission au 15.'),
   ];
 }

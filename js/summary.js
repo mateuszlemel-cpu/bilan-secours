@@ -1,11 +1,15 @@
 // Construit la transmission : une seule structure pour l'écran, la copie et le PDF.
-import { STEPS, TIMES, gesture } from './data.js';
+import { STEPS, TIMES, REFUSALS, DISPATCH, IDENTITY, CLOSING, gesture, isAlert } from './data.js';
 import { MEASURES, categoryOf, categoryLabel, normsFor, evaluate, latestValues, valueOf, formatValue, unitOf } from './norms.js';
 
 export const hm = (iso) => new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
 export const dmy = (iso) => new Date(iso).toLocaleDateString('fr-FR');
 
-export const filled = (v) => (Array.isArray(v) ? v.length > 0 : v != null && String(v).trim() !== '');
+export function filled(v) {
+  if (Array.isArray(v)) return v.length > 0;
+  if (v != null && typeof v === 'object') return Object.values(v).some(filled);
+  return v != null && String(v).trim() !== '';
+}
 
 export function victimLine(it) {
   const { sex, age, ageUnit, name } = it.victim;
@@ -20,6 +24,9 @@ function phrase(field, value) {
     if (typeof field.say === 'function') return field.say(v);
     return field.say?.[v] ?? v;
   };
+  if (field.type === 'counts') {
+    return field.options.filter(([key]) => filled(value[key])).map(([key, label]) => `${label} ${value[key].trim()}`).join(', ');
+  }
   if (Array.isArray(value)) {
     if (typeof field.say === 'function') return field.say(value.join(', '));
     return value.map(one).join(', ');
@@ -43,22 +50,49 @@ export function actionText(a) {
   return text;
 }
 
-// Horaires, équipe et devenir. Absent des fiches créées avant cet ajout.
-export function followUpLines(it) {
+// Déclenchement, horaires, identité et devenir. Absents des fiches créées avant ces ajouts.
+export function followUpSections(it) {
   const s = it.suivi ?? {};
-  const lines = [];
+  const listed = (fields) => fields.filter(([key]) => filled(s[key])).map(([key, label, type]) => {
+    const value = type === 'date' ? s[key].split('-').reverse().join('/') : s[key].trim();
+    return `${label} : ${value}`;
+  });
+
+  const run = listed(DISPATCH);
   const times = TIMES.filter(([key]) => filled(s[key])).map(([key, label]) => `${label} : ${s[key]}`);
-  if (times.length) lines.push(times.join(' · '));
+  if (times.length) run.push(times.join(' · '));
   if (filled(s.intervenants)) {
-    lines.push(`Intervenants : ${s.intervenants.split('\n').map((n) => n.trim()).filter(Boolean).join(', ')}`);
+    run.push(`Intervenants : ${s.intervenants.split('\n').map((n) => n.trim()).filter(Boolean).join(', ')}`);
   }
-  if (filled(s.devenir)) lines.push(`Devenir de la victime : ${s.devenir}`);
+
+  const out = [];
+  if (filled(s.devenir)) out.push(`Devenir de la victime : ${s.devenir}`);
   if (s.devenir === 'Transportée') {
-    if (filled(s.transporteur)) lines.push(`Transport : ${s.transporteur}`);
-    if (filled(s.destination)) lines.push(`Destination : ${s.destination.trim()}`);
+    if (filled(s.transporteur)) out.push(`Transport : ${s.transporteur}`);
+    if (filled(s.destination)) out.push(`Destination : ${s.destination.trim()}`);
   }
-  if (filled(s.precisions)) lines.push(`Précisions : ${s.precisions.trim()}`);
-  return lines;
+  if (filled(s.precisions)) out.push(`Précisions : ${s.precisions.trim()}`);
+  out.push(...listed(CLOSING));
+
+  const sections = [
+    { title: 'Intervention', lines: run },
+    { title: 'Identité', lines: listed(IDENTITY) },
+    { title: 'Devenir', lines: out },
+  ];
+  if (s.devenir === 'Refus de prise en charge') {
+    const refused = REFUSALS.filter((r) => s.refuse?.includes(r)).map((r) => r.toLowerCase()).join(' et ') || '........................';
+    sections.push({
+      title: 'Décharge de responsabilité',
+      lines: [
+        `Informé(e) de mon état et des risques encourus, je refuse à ${s.refusH || '....h....'} : ${refused}.`,
+        ...(filled(s.temoins) ? [`Témoins : ${s.temoins.trim()}`] : []),
+        'Victime (nom, date de naissance, signature) : ................................................',
+        'Témoin 1 : ................................................',
+        'Témoin 2 : ................................................',
+      ],
+    });
+  }
+  return sections.filter((section) => section.lines.length);
 }
 
 export function buildSummary(it, settings) {
@@ -66,21 +100,21 @@ export function buildSummary(it, settings) {
   const latest = latestValues(it.vitals);
   const lastTime = it.vitals.length ? it.vitals.map((v) => v.time).sort().at(-1) : null;
   const sections = [];
-  const add = (title, lines) => lines.length && sections.push({ title, lines });
-  const line = (text, alert = false) => ({ text, alert });
+  const add = (title, lines, tone) => lines.length && sections.push({ title, lines, tone });
+  const line = (text, alert = false, step = null) => ({ text, alert, step });
 
   const who = [];
   if (filled(settings.team)) who.push(line(`Ici ${settings.team.trim()}.`));
   if (filled(it.bilan.circ?.lieu)) who.push(line(`Lieu : ${it.bilan.circ.lieu.trim()}`));
   const category = categoryLabel(categoryOf(it.victim)).toLowerCase();
   who.push(line(`${victimLine(it)} (${category}${it.victim.irc ? ', insuffisance respiratoire chronique' : ''})`));
-  add('Identification', who);
+  add('Identification', who, 'id');
 
   const circ = it.bilan.circ ?? {};
   const circStep = STEPS.find((s) => s.id === 'circ');
   add('Motif et circonstances', circStep.fields
     .filter((f) => f.k !== 'lieu' && filled(circ[f.k]))
-    .map((f) => line(`${f.label} : ${phrase(f, circ[f.k])}`)));
+    .map((f) => line(`${f.label} : ${phrase(f, circ[f.k])}`)), 'circ');
 
   add('Urgence vitale', STEPS.filter((s) => 'xabcde'.includes(s.id) && s.id.length === 1).map((step) => {
     const data = it.bilan[step.id] ?? {};
@@ -88,9 +122,10 @@ export function buildSummary(it, settings) {
     const words = [];
     for (const f of step.fields) {
       if (!filled(data[f.k])) continue;
-      if (f.alert?.includes(data[f.k])) alert = true;
+      if (isAlert(f, data[f.k])) alert = true;
       words.push(phrase(f, data[f.k]));
     }
+    if (step.id === 'c' && filled(it.victim.paHabituelle)) words.push(`PA habituelle ${it.victim.paHabituelle.trim()}`);
     const values = [];
     for (const key of step.measures ?? []) {
       const found = latest[key];
@@ -108,8 +143,8 @@ export function buildSummary(it, settings) {
       values.push(text);
     }
     const body = [words.join(', '), values.join(', ')].filter(Boolean).join(' ; ');
-    return line(`${step.id.toUpperCase()} : ${body || 'non évalué'}`, alert);
-  }));
+    return line(`${step.id.toUpperCase()} : ${body || 'non évalué'}`, alert, step.id);
+  }), 'vital');
 
   const comp = it.bilan.comp ?? {};
   const compStep = STEPS.find((s) => s.id === 'comp');
@@ -117,11 +152,11 @@ export function buildSummary(it, settings) {
     .filter((f) => filled(comp[f.k]))
     .map((f) => line(`${f.label} : ${phrase(f, comp[f.k])}`));
   if (latest.eva) compLines.push(line(measureText('eva', latest.eva.value, settings, norms), !!evaluate('eva', latest.eva.value, norms)));
-  add('Complémentaire', compLines);
+  add('Complémentaire', compLines, 'comp');
 
   add('Gestes effectués', [...it.actions]
     .sort((a, b) => a.time.localeCompare(b.time))
-    .map((a) => line(`${hm(a.time)}  ${actionText(a)}`)));
+    .map((a) => line(`${hm(a.time)}  ${actionText(a)}`)), 'gestes');
 
   const sorted = [...it.vitals].sort((a, b) => a.time.localeCompare(b.time));
   const trends = [];
@@ -132,9 +167,9 @@ export function buildSummary(it, settings) {
     const last = series.at(-1);
     trends.push(line(`${m.label} : ${formatValue(m.k, first, settings)} → ${formatValue(m.k, last, settings)} ${unitOf(m.k, settings)}`, !!evaluate(m.k, last, norms)));
   }
-  add('Évolution', trends);
+  add('Évolution', trends, 'trend');
 
-  if (filled(it.demande)) add('Demande', [line(it.demande.trim())]);
+  if (filled(it.demande)) add('Demande', [line(it.demande.trim())], 'id');
   if (lastTime) sections.find((s) => s.title === 'Urgence vitale').title = `Urgence vitale (constantes de ${hm(lastTime)})`;
   return sections;
 }
