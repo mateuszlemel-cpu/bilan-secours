@@ -1,5 +1,5 @@
 // Mode hors ligne. Augmente VERSION à chaque modification de l'application.
-const VERSION = 'bilan-v3';
+const VERSION = 'bilan-v4';
 const FILES = [
   './', 'index.html', 'style.css', 'manifest.webmanifest',
   'js/app.js', 'js/data.js', 'js/norms.js', 'js/pdf.js', 'js/store.js', 'js/summary.js', 'js/ui.js',
